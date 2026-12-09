@@ -260,21 +260,26 @@ pub fn render_ha_overview(
                                             .as_ref()
                                             .is_some_and(|status| status.role == NodeRole::Primary)
                                 });
-                                let response = ui.allocate_ui(egui::vec2(card_width, 0.0), |ui| {
-                                    let tab =
-                                        node_tabs.entry(node.connection_id.clone()).or_default();
-                                    render_node(
-                                        ui,
-                                        node,
-                                        connection,
-                                        monitoring.stale_after_seconds,
-                                        tab,
-                                        node_config_drafts,
-                                        &cluster.id,
-                                        &cluster.name,
-                                        other_primary_is_online,
-                                    )
-                                });
+                                let response = ui.allocate_ui_with_layout(
+                                    egui::vec2(card_width, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        let tab = node_tabs
+                                            .entry(node.connection_id.clone())
+                                            .or_default();
+                                        render_node(
+                                            ui,
+                                            node,
+                                            connection,
+                                            monitoring.stale_after_seconds,
+                                            tab,
+                                            node_config_drafts,
+                                            &cluster.id,
+                                            &cluster.name,
+                                            other_primary_is_online,
+                                        )
+                                    },
+                                );
                                 if response.inner.is_some() {
                                     action = response.inner;
                                 }
@@ -962,7 +967,10 @@ fn draw_arrow_head(painter: &egui::Painter, start: egui::Pos2, end: egui::Pos2, 
 
 #[cfg(test)]
 mod tests {
-    use super::upstream_matches_primary;
+    use super::{HaNodeTab, render_ha_overview, upstream_matches_primary};
+    use crate::ha::{HaCluster, HaMonitoringConfig, HaNode};
+    use crate::models::ConnectionConfig;
+    use std::collections::{HashMap, VecDeque};
 
     #[test]
     fn topology_requires_upstream_metadata_to_match_profile_endpoint() {
@@ -990,5 +998,58 @@ mod tests {
             "db-primary.internal",
             5432
         ));
+    }
+
+    #[test]
+    fn wrapped_node_card_renders_inside_a_vertical_child_layout() {
+        let connection = ConnectionConfig {
+            id: "server-1".to_string(),
+            name: "Server 1".to_string(),
+            ..ConnectionConfig::default()
+        };
+        let saved_connections = vec![connection.clone()];
+        let mut clusters = vec![HaCluster {
+            id: "cluster-1".to_string(),
+            name: "Cluster 1".to_string(),
+            connection_ids: vec![connection.id.clone()],
+        }];
+        let nodes = vec![HaNode {
+            connection_id: connection.id.clone(),
+            name: connection.name.clone(),
+            host_port: "localhost:5432".to_string(),
+            database: "postgres".to_string(),
+            configured_host: connection.host.clone(),
+            configured_port: connection.port,
+            status: None,
+            error: None,
+            last_updated: None,
+            is_refreshing: false,
+            is_connected: false,
+        }];
+        let mut monitoring = HaMonitoringConfig::default();
+        let mut new_cluster_name = String::new();
+        let mut selected_connection = None;
+        let mut node_tabs = HashMap::<String, HaNodeTab>::new();
+        let mut node_config_drafts = HashMap::new();
+        let events = VecDeque::new();
+
+        let context = egui::Context::default();
+        let _ = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                render_ha_overview(
+                    ui,
+                    &mut clusters,
+                    &saved_connections,
+                    &nodes,
+                    false,
+                    &mut monitoring,
+                    &events,
+                    &mut new_cluster_name,
+                    &mut selected_connection,
+                    &mut node_tabs,
+                    &mut node_config_drafts,
+                );
+            });
+        });
     }
 }
