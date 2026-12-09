@@ -2,12 +2,34 @@ use crate::ha::{
     HaCluster, HaEventSeverity, HaMonitoringConfig, HaNode, HaStatusChange, NodeRole,
     PrimaryStandbyStatus, ReplicationStatus, WalReceiverStatus,
 };
+use crate::ha::{TopologyNode, TopologyNodeState};
 use crate::models::ConnectionConfig;
 use egui::{Color32, RichText, Ui};
-use std::time::Duration;
-use crate::ha::{TopologyNode, TopologyNodeState};
 use std::collections::HashMap;
+use std::time::Duration;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum HaNodeTab {
+    #[default]
+    Status,
+    Connection,
+}
+
+pub enum HaOverviewAction {
+    RemoveNode {
+        cluster_id: String,
+        connection_id: String,
+        node_name: String,
+        cluster_name: String,
+    },
+    SaveConnectionProfile(ConnectionConfig),
+    PromoteStandby {
+        cluster_id: String,
+        connection_id: String,
+        node_name: String,
+        cluster_name: String,
+    },
+}
 
 pub fn render_ha_overview(
     ui: &mut Ui,
@@ -19,9 +41,12 @@ pub fn render_ha_overview(
     events: &std::collections::VecDeque<HaStatusChange>,
     new_cluster_name: &mut String,
     selected_connection: &mut Option<String>,
-) -> (bool, bool) {
+    node_tabs: &mut HashMap<String, HaNodeTab>,
+    node_config_drafts: &mut HashMap<String, ConnectionConfig>,
+) -> (bool, bool, Option<HaOverviewAction>) {
     let mut refresh = false;
     let mut config_changed = false;
+    let mut action = None;
     ui.horizontal(|ui| {
         ui.heading("High Availability Overview");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -128,7 +153,6 @@ pub fn render_ha_overview(
             .auto_shrink([false; 2])
             .show(ui, |ui| {
                 let mut remove_cluster = None;
-                let mut remove_node = None;
                 for cluster in clusters.iter_mut() {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -138,24 +162,31 @@ pub fn render_ha_overview(
                         }
                     });
 
-                    let available: Vec<_> = saved_connections
-                        .iter()
-                        .filter(|connection| !cluster.connection_ids.contains(&connection.id))
-                        .collect();
-                    if !available.is_empty() {
-                        if selected_connection
-                            .as_ref()
-                            .is_none_or(|selected| !available.iter().any(|c| &c.id == selected))
-                        {
-                            *selected_connection = Some(available[0].id.clone());
-                        }
-                        ui.horizontal(|ui| {
-                            let selected_label = selected_connection
-                                .as_ref()
-                                .and_then(|id| available.iter().find(|c| &c.id == id))
-                                .map(|connection| connection.name.as_str())
-                                .unwrap_or("Select saved connection");
-                            egui::ComboBox::from_id_salt(("ha_cluster_connection", &cluster.id))
+                    {
+                        let available: Vec<_> = saved_connections
+                            .iter()
+                            .filter(|connection| !cluster.connection_ids.contains(&connection.id))
+                            .collect();
+                        if !available.is_empty() {
+                            if selected_connection.as_ref().is_none_or(|selected| {
+                                !available
+                                    .iter()
+                                    .any(|connection| &connection.id == selected)
+                            }) {
+                                *selected_connection = Some(available[0].id.clone());
+                            }
+                            ui.horizontal(|ui| {
+                                let selected_label = selected_connection
+                                    .as_ref()
+                                    .and_then(|id| {
+                                        available.iter().find(|connection| &connection.id == id)
+                                    })
+                                    .map(|connection| connection.name.as_str())
+                                    .unwrap_or("Select saved connection");
+                                egui::ComboBox::from_id_salt((
+                                    "ha_cluster_connection",
+                                    &cluster.id,
+                                ))
                                 .selected_text(selected_label)
                                 .show_ui(ui, |ui| {
                                     for connection in &available {
@@ -166,49 +197,103 @@ pub fn render_ha_overview(
                                         );
                                     }
                                 });
-                            if ui.button("Add node").clicked() {
-                                if let Some(connection_id) = selected_connection.clone() {
-                                    if available
+                                if ui.button("Add node").clicked()
+                                    && let Some(connection_id) = selected_connection.clone()
+                                    && available
                                         .iter()
                                         .any(|connection| connection.id == connection_id)
-                                    {
-                                        cluster.connection_ids.push(connection_id);
-                                        config_changed = true;
-                                    }
+                                {
+                                    cluster.connection_ids.push(connection_id);
+                                    config_changed = true;
                                 }
-                            }
-                        });
-                    } else {
-                        ui.label(
-                            RichText::new("All saved connections are already in this cluster.")
-                                .small()
-                                .color(Color32::GRAY),
-                        );
+                            });
+                        } else {
+                            ui.label(
+                                RichText::new("All saved connections are already in this cluster.")
+                                    .small()
+                                    .color(Color32::GRAY),
+                            );
+                        }
                     }
 
                     if cluster.connection_ids.is_empty() {
                         ui.label("No nodes have been associated with this cluster.");
                     }
+                    let card_spacing = ui.spacing().item_spacing.x;
+                    let available_width = ui.available_width();
+                    let card_width = if available_width >= 560.0 {
+                        ((available_width - card_spacing) / 2.0).min(360.0)
+                    } else {
+                        available_width
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        for connection_id in &cluster.connection_ids {
+                            if let Some(node) = nodes
+                                .iter()
+                                .find(|node| &node.connection_id == connection_id)
+                            {
+                                let Some(connection) = saved_connections
+                                    .iter()
+                                    .find(|connection| &connection.id == connection_id)
+                                else {
+                                    continue;
+                                };
+                                let cluster_nodes: Vec<_> = cluster
+                                    .connection_ids
+                                    .iter()
+                                    .filter_map(|id| {
+                                        nodes.iter().find(|node| &node.connection_id == id)
+                                    })
+                                    .collect();
+                                let other_primary_is_online = cluster_nodes.iter().any(|other| {
+                                    other.connection_id != node.connection_id
+                                        && other.is_connected
+                                        && other.error.is_none()
+                                        && other.last_updated.is_some_and(|updated| {
+                                            updated.elapsed()
+                                                < Duration::from_secs(
+                                                    monitoring.stale_after_seconds,
+                                                )
+                                        })
+                                        && other
+                                            .status
+                                            .as_ref()
+                                            .is_some_and(|status| status.role == NodeRole::Primary)
+                                });
+                                let response = ui.allocate_ui(egui::vec2(card_width, 0.0), |ui| {
+                                    let tab =
+                                        node_tabs.entry(node.connection_id.clone()).or_default();
+                                    render_node(
+                                        ui,
+                                        node,
+                                        connection,
+                                        monitoring.stale_after_seconds,
+                                        tab,
+                                        node_config_drafts,
+                                        &cluster.id,
+                                        &cluster.name,
+                                        other_primary_is_online,
+                                    )
+                                });
+                                if response.inner.is_some() {
+                                    action = response.inner;
+                                }
+                            }
+                        }
+                    });
                     for connection_id in &cluster.connection_ids {
-                        if let Some(node) = nodes
+                        if !nodes
                             .iter()
-                            .find(|node| &node.connection_id == connection_id)
-                        {
-                            render_node(ui, node, monitoring.stale_after_seconds);
-                        } else if let Some(connection) = saved_connections
-                            .iter()
-                            .find(|connection| &connection.id == connection_id)
+                            .any(|node| &node.connection_id == connection_id)
+                            && let Some(connection) = saved_connections
+                                .iter()
+                                .find(|connection| &connection.id == connection_id)
                         {
                             ui.label(format!(
                                 "{} — connection profile unavailable",
                                 connection.name
                             ));
                         }
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Remove node").clicked() {
-                                remove_node = Some((cluster.id.clone(), connection_id.clone()));
-                            }
-                        });
                     }
 
                     render_relationships(ui, cluster, nodes, monitoring.stale_after_seconds);
@@ -218,12 +303,6 @@ pub fn render_ha_overview(
                 if let Some(cluster_id) = remove_cluster {
                     clusters.retain(|cluster| cluster.id != cluster_id);
                     config_changed = true;
-                }
-                if let Some((cluster_id, connection_id)) = remove_node {
-                    if let Some(cluster) = clusters.iter_mut().find(|c| c.id == cluster_id) {
-                        cluster.connection_ids.retain(|id| id != &connection_id);
-                        config_changed = true;
-                    }
                 }
             });
     }
@@ -263,10 +342,20 @@ pub fn render_ha_overview(
         .small()
         .color(Color32::GRAY),
     );
-    (refresh, config_changed)
+    (refresh, config_changed, action)
 }
 
-fn render_node(ui: &mut Ui, node: &HaNode, stale_after_seconds: u64) {
+fn render_node(
+    ui: &mut Ui,
+    node: &HaNode,
+    connection: &ConnectionConfig,
+    stale_after_seconds: u64,
+    tab: &mut HaNodeTab,
+    drafts: &mut HashMap<String, ConnectionConfig>,
+    cluster_id: &str,
+    cluster_name: &str,
+    other_primary_is_online: bool,
+) -> Option<HaOverviewAction> {
     let role = node
         .status
         .as_ref()
@@ -279,95 +368,303 @@ fn render_node(ui: &mut Ui, node: &HaNode, stale_after_seconds: u64) {
     } else {
         "Not connected"
     };
+    let mut action = None;
+    let mut discard_draft = false;
 
     ui.group(|ui| {
-        egui::CollapsingHeader::new(format!(
-            "{} — {} / {} · {} · {}",
-            node.name, node.host_port, node.database, role, connection_state
-        ))
-        .id_salt(("ha_node", &node.connection_id))
-        .default_open(true)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(updated) = node.last_updated {
-                    let age = updated.elapsed();
-                    if age >= Duration::from_secs(stale_after_seconds) {
-                        ui.label(
-                            RichText::new(format!("STALE — updated {}s ago", age.as_secs()))
-                                .small()
-                                .color(Color32::YELLOW),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(format!("Updated {}s ago", age.as_secs()))
-                                .small()
-                                .color(Color32::GRAY),
-                        );
-                    }
-                } else if node.is_refreshing {
-                    ui.label(RichText::new("Checking...").small().color(Color32::YELLOW));
-                } else {
-                    ui.label(RichText::new("Not checked").small().color(Color32::GRAY));
-                }
-                if node.is_connected && node.error.is_none() {
-                    ui.label(RichText::new("Connected").color(Color32::LIGHT_GREEN));
-                } else if node.is_connected {
-                    ui.label(RichText::new("Status check failed").color(Color32::YELLOW));
-                } else {
-                    ui.label(RichText::new("Not connected").color(Color32::GRAY));
-                }
-            });
-            if let Some(error) = &node.error {
-                ui.label(RichText::new(error).color(Color32::YELLOW));
-            }
-            match &node.status {
-                Some(status) => {
-                    let role_color = match status.role {
-                        NodeRole::Primary => Color32::from_rgb(100, 220, 130),
-                        NodeRole::Standby => Color32::from_rgb(100, 180, 255),
-                    };
-                    ui.label(
-                        RichText::new(status.role.label())
-                            .color(role_color)
-                            .strong(),
-                    );
-                    if let Some(identifier) = &status.system_identifier {
-                        ui.label(format!("Cluster system identifier: {identifier}"));
-                    } else if let Some(error) = &status.system_identifier_error {
-                        ui.label(
-                            RichText::new(format!("Cluster identifier unknown: {error}"))
-                                .small()
-                                .color(Color32::YELLOW),
-                        );
-                    }
-                    match &status.replication {
-                        ReplicationStatus::Primary { standbys } => {
-                            primary_standby_details(ui, standbys);
-                        }
-                        ReplicationStatus::Standby { receiver } => {
-                            if let Some(receiver) = receiver {
-                                wal_receiver_details(ui, receiver);
-                            } else {
-                                ui.label("WAL receiver: none reported");
+        let id = ui.make_persistent_id(("ha_node", &node.connection_id));
+        let header =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
+                .show_header(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button("More", |ui| {
+                            if ui.button("Remove from cluster…").clicked() {
+                                action = Some(HaOverviewAction::RemoveNode {
+                                    cluster_id: cluster_id.to_string(),
+                                    connection_id: node.connection_id.clone(),
+                                    node_name: node.name.clone(),
+                                    cluster_name: cluster_name.to_string(),
+                                });
+                                ui.close_menu();
                             }
-                        }
-                        ReplicationStatus::Unknown { reason } => {
-                            ui.label(
-                                RichText::new(format!("Replication status unknown: {reason}"))
-                                    .color(Color32::YELLOW),
-                            );
+                        });
+                    });
+                    ui.label(RichText::new(&node.name).strong());
+                    ui.label(RichText::new(format!("{role} · {connection_state}")).small());
+                });
+        header.body(|ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(tab, HaNodeTab::Status, "Status");
+                ui.selectable_value(tab, HaNodeTab::Connection, "Connection");
+            });
+            ui.separator();
+
+            match tab {
+                HaNodeTab::Status => {
+                    render_node_status(
+                        ui,
+                        node,
+                        stale_after_seconds,
+                        cluster_id,
+                        cluster_name,
+                        other_primary_is_online,
+                        &mut action,
+                    );
+                }
+                HaNodeTab::Connection => {
+                    if let Some(edit_action) = render_connection_settings(ui, connection, drafts) {
+                        match edit_action {
+                            ProfileEditAction::Save(updated) => {
+                                discard_draft = true;
+                                action = Some(HaOverviewAction::SaveConnectionProfile(updated));
+                            }
+                            ProfileEditAction::Discard => discard_draft = true,
                         }
                     }
-                }
-                None if node.is_connected => {
-                    ui.label(RichText::new("Role unknown").color(Color32::YELLOW));
-                }
-                None => {
-                    ui.label(RichText::new("Role unknown").color(Color32::GRAY));
                 }
             }
         });
     });
+
+    if discard_draft {
+        drafts.remove(&node.connection_id);
+    }
+    action
+}
+
+fn render_node_status(
+    ui: &mut Ui,
+    node: &HaNode,
+    stale_after_seconds: u64,
+    cluster_id: &str,
+    cluster_name: &str,
+    other_primary_is_online: bool,
+    action: &mut Option<HaOverviewAction>,
+) {
+    ui.label(format!("Endpoint: {} / {}", node.host_port, node.database));
+    ui.horizontal(|ui| {
+        if let Some(updated) = node.last_updated {
+            let age = updated.elapsed();
+            if age >= Duration::from_secs(stale_after_seconds) {
+                ui.label(
+                    RichText::new(format!("STALE — updated {}s ago", age.as_secs()))
+                        .small()
+                        .color(Color32::YELLOW),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("Updated {}s ago", age.as_secs()))
+                        .small()
+                        .color(Color32::GRAY),
+                );
+            }
+        } else if node.is_refreshing {
+            ui.label(RichText::new("Checking...").small().color(Color32::YELLOW));
+        } else {
+            ui.label(RichText::new("Not checked").small().color(Color32::GRAY));
+        }
+        if node.is_connected && node.error.is_none() {
+            ui.label(RichText::new("Connected").color(Color32::LIGHT_GREEN));
+        } else if node.is_connected {
+            ui.label(RichText::new("Status check failed").color(Color32::YELLOW));
+        } else {
+            ui.label(RichText::new("Not connected").color(Color32::GRAY));
+        }
+    });
+    if let Some(error) = &node.error {
+        ui.label(RichText::new(error).color(Color32::YELLOW));
+    }
+    match &node.status {
+        Some(status) => {
+            let role_color = match status.role {
+                NodeRole::Primary => Color32::from_rgb(100, 220, 130),
+                NodeRole::Standby => Color32::from_rgb(100, 180, 255),
+            };
+            ui.label(
+                RichText::new(status.role.label())
+                    .color(role_color)
+                    .strong(),
+            );
+            if let Some(identifier) = &status.system_identifier {
+                ui.label(format!("Cluster system identifier: {identifier}"));
+            } else if let Some(error) = &status.system_identifier_error {
+                ui.label(
+                    RichText::new(format!("Cluster identifier unknown: {error}"))
+                        .small()
+                        .color(Color32::YELLOW),
+                );
+            }
+            match &status.replication {
+                ReplicationStatus::Primary { standbys } => {
+                    primary_standby_details(ui, standbys);
+                }
+                ReplicationStatus::Standby { receiver } => {
+                    if let Some(receiver) = receiver {
+                        wal_receiver_details(ui, receiver);
+                    } else {
+                        ui.label("WAL receiver: none reported");
+                    }
+                }
+                ReplicationStatus::Unknown { reason } => {
+                    ui.label(
+                        RichText::new(format!("Replication status unknown: {reason}"))
+                            .color(Color32::YELLOW),
+                    );
+                }
+            }
+            if status.role == NodeRole::Standby {
+                let fresh = node.last_updated.is_some_and(|updated| {
+                    updated.elapsed() < Duration::from_secs(stale_after_seconds)
+                });
+                let can_promote =
+                    node.is_connected && node.error.is_none() && fresh && !other_primary_is_online;
+                if ui
+                    .add_enabled(can_promote, egui::Button::new("Promote standby…"))
+                    .on_disabled_hover_text(if other_primary_is_online {
+                        "Another reachable primary is reporting in this cluster. Fence it before failover."
+                    } else {
+                        "Promotion requires a fresh status check on a connected standby."
+                    })
+                    .clicked()
+                {
+                    *action = Some(HaOverviewAction::PromoteStandby {
+                        cluster_id: cluster_id.to_string(),
+                        connection_id: node.connection_id.clone(),
+                        node_name: node.name.clone(),
+                        cluster_name: cluster_name.to_string(),
+                    });
+                }
+                if other_primary_is_online {
+                    ui.label(
+                        RichText::new("Promotion is disabled while another primary is reachable.")
+                            .small()
+                            .color(Color32::YELLOW),
+                    );
+                }
+            } else {
+                ui.label(
+                    RichText::new(
+                        "A primary cannot be demoted through PostgreSQL SQL alone; server reconfiguration is required.",
+                    )
+                    .small()
+                    .color(Color32::GRAY),
+                );
+            }
+        }
+        None if node.is_connected => {
+            ui.label(RichText::new("Role unknown").color(Color32::YELLOW));
+        }
+        None => {
+            ui.label(RichText::new("Role unknown").color(Color32::GRAY));
+        }
+    }
+}
+
+enum ProfileEditAction {
+    Save(ConnectionConfig),
+    Discard,
+}
+
+fn render_connection_settings(
+    ui: &mut Ui,
+    connection: &ConnectionConfig,
+    drafts: &mut HashMap<String, ConnectionConfig>,
+) -> Option<ProfileEditAction> {
+    let draft = drafts
+        .entry(connection.id.clone())
+        .or_insert_with(|| connection.clone());
+    ui.label(
+        RichText::new(
+            "Changes apply to the saved PostgreSQL profile; reconnect to use updated connection settings.",
+        )
+        .small()
+        .color(Color32::GRAY),
+    );
+    ui.label(
+        RichText::new(
+            "These are PostgreSQL credentials, not OS sudo credentials. The password is saved with this profile.",
+        )
+        .small()
+        .color(Color32::GRAY),
+    );
+    egui::Grid::new(("ha_node_connection", &connection.id))
+        .num_columns(2)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Profile name");
+            ui.text_edit_singleline(&mut draft.name);
+            ui.end_row();
+
+            ui.label("Host");
+            ui.text_edit_singleline(&mut draft.host);
+            ui.end_row();
+
+            ui.label("Port");
+            ui.add(egui::DragValue::new(&mut draft.port).range(1..=u16::MAX));
+            ui.end_row();
+
+            ui.label("Database");
+            ui.text_edit_singleline(&mut draft.database);
+            ui.end_row();
+
+            ui.label("Username");
+            ui.text_edit_singleline(&mut draft.username);
+            ui.end_row();
+
+            ui.label("Password");
+            ui.add(egui::TextEdit::singleline(&mut draft.password).password(true));
+            ui.end_row();
+
+            ui.label("TLS");
+            egui::ComboBox::from_id_salt(("ha_node_tls_mode", &connection.id))
+                .selected_text(draft.tls_mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        crate::models::TlsMode::Disable,
+                        crate::models::TlsMode::Prefer,
+                        crate::models::TlsMode::Require,
+                    ] {
+                        ui.selectable_value(&mut draft.tls_mode, mode, mode.label());
+                    }
+                });
+            ui.end_row();
+
+            if draft.tls_mode != crate::models::TlsMode::Disable {
+                ui.label("CA certificate path");
+                ui.text_edit_singleline(&mut draft.tls_root_cert);
+                ui.end_row();
+            }
+
+            ui.label("Statement timeout");
+            ui.add(
+                egui::DragValue::new(&mut draft.statement_timeout_seconds)
+                    .range(0..=86_400)
+                    .suffix(" s"),
+            );
+            ui.end_row();
+
+            ui.label("Lock timeout");
+            ui.add(
+                egui::DragValue::new(&mut draft.lock_timeout_seconds)
+                    .range(0..=86_400)
+                    .suffix(" s"),
+            );
+            ui.end_row();
+        });
+
+    let mut action = None;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(*draft != *connection, egui::Button::new("Save profile"))
+            .clicked()
+        {
+            action = Some(ProfileEditAction::Save(draft.clone()));
+        }
+        if ui.button("Discard changes").clicked() {
+            action = Some(ProfileEditAction::Discard);
+        }
+    });
+    action
 }
 
 fn render_relationships(
@@ -426,10 +723,7 @@ fn render_relationships(
     painter.rect_stroke(
         rect,
         6.0,
-        egui::Stroke::new(
-            1.0,
-            visuals.widgets.noninteractive.bg_stroke.color,
-        ),
+        egui::Stroke::new(1.0_f32, visuals.widgets.noninteractive.bg_stroke.color),
     );
 
     let left_x = rect.left() + 16.0;
@@ -509,7 +803,7 @@ fn render_relationships(
             ) {
                 let start = from_rect.right_center();
                 let end = to_rect.left_center();
-                let stroke = egui::Stroke::new(2.0, Color32::from_rgb(100, 220, 130));
+                let stroke = egui::Stroke::new(2.0_f32, Color32::from_rgb(100, 220, 130));
                 painter.line_segment([start, end], stroke);
                 draw_arrow_head(&painter, start, end, stroke.color);
 

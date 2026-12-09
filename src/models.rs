@@ -649,6 +649,15 @@ pub enum ConfirmAction {
         table: String,
         primary_key: Vec<(String, CellValue)>,
     },
+    RemoveHaClusterNode {
+        cluster_id: String,
+        connection_id: String,
+    },
+    PromoteStandby {
+        cluster_id: String,
+        connection_id: String,
+        old_primary_fenced: bool,
+    },
 }
 
 #[derive(Debug, Clone)]

@@ -660,6 +660,22 @@ pub fn render_confirm_dialog(
             ui.add_space(6.0);
 
             ui.label(&state.message);
+            let promotion_acknowledged = if let Some(
+                crate::models::ConfirmAction::PromoteStandby {
+                    old_primary_fenced,
+                    ..
+                },
+            ) = state.action.as_mut()
+            {
+                ui.add_space(8.0);
+                ui.checkbox(
+                    old_primary_fenced,
+                    "I have fenced the former primary and it cannot accept writes.",
+                );
+                *old_primary_fenced
+            } else {
+                false
+            };
             let sql_preview = match state.action.as_ref() {
                 Some(crate::models::ConfirmAction::ExecuteSql { sql, .. })
                 | Some(crate::models::ConfirmAction::ExecuteDdl(sql)) => Some(sql),
@@ -686,10 +702,22 @@ pub fn render_confirm_dialog(
                         | crate::models::ConfirmAction::SwitchDatabaseWithOpenTransaction { .. }
                 )
             );
+            let is_promote_standby = matches!(
+                state.action.as_ref(),
+                Some(crate::models::ConfirmAction::PromoteStandby { .. })
+            );
+            let is_remove_ha_node = matches!(
+                state.action.as_ref(),
+                Some(crate::models::ConfirmAction::RemoveHaClusterNode { .. })
+            );
             ui.label(RichText::new(if is_sql_review {
                 "Confirm the target and SQL before execution. The database may apply only part of a multi-statement script if an error occurs."
             } else if is_session_change {
                 "Uncommitted changes will be rolled back when the PostgreSQL session closes."
+            } else if is_promote_standby {
+                "Promotion changes the standby into a writable primary. It does not fence or demote any other server."
+            } else if is_remove_ha_node {
+                "This removes only the local cluster association; the saved connection and PostgreSQL server are unchanged."
             } else {
                 "This action is permanent and cannot be undone."
             }).size(11.0).color(Color32::GRAY));
@@ -718,12 +746,24 @@ pub fn render_confirm_dialog(
                                 | crate::models::ConfirmAction::SwitchDatabaseWithOpenTransaction { .. }
                         )
                     );
+                    let is_promote_standby = matches!(
+                        state.action.as_ref(),
+                        Some(crate::models::ConfirmAction::PromoteStandby { .. })
+                    );
+                    let is_remove_ha_node = matches!(
+                        state.action.as_ref(),
+                        Some(crate::models::ConfirmAction::RemoveHaClusterNode { .. })
+                    );
                     let confirm_btn = ui.add_enabled(
-                        !is_busy,
+                        !is_busy && (!is_promote_standby || promotion_acknowledged),
                         egui::Button::new(RichText::new(if is_sql_review {
                             "Execute SQL"
                         } else if is_session_change {
                             "Continue (roll back)"
+                        } else if is_promote_standby {
+                                "Promote standby"
+                        } else if is_remove_ha_node {
+                                "Remove node"
                         } else {
                             "Yes, Delete"
                         })

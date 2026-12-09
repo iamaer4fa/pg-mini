@@ -40,6 +40,7 @@ pub enum DbRequest {
     FetchSystemStats,
     FetchProvisioningPreflight,
     FetchHaStatus,
+    PromoteStandby,
     SaveRole(RoleForm),
     DropRole(String),
     ExecuteDdl(String),
@@ -169,6 +170,7 @@ pub enum DbResponse {
         result: Result<String, String>,
     },
     HaStatusFetched(Result<HaNodeStatus, String>),
+    StandbyPromoted(Result<bool, String>),
     SchemasFetched {
         database: String,
         result: Result<Vec<String>, String>,
@@ -326,6 +328,19 @@ impl DbWorker {
                                     let _ = res_tx.send(DbResponse::Busy(true));
                                     let result = fetch_ha_status_impl(client).await;
                                     let _ = res_tx.send(DbResponse::HaStatusFetched(result));
+                                    let _ = res_tx.send(DbResponse::Busy(false));
+                                }
+                            }
+                            DbRequest::PromoteStandby => {
+                                if let Some(client) = &current_client {
+                                    let _ = res_tx.send(DbResponse::Busy(true));
+                                    let result = promote_standby_impl(client).await;
+                                    let promoted = matches!(result, Ok(true));
+                                    let _ = res_tx.send(DbResponse::StandbyPromoted(result));
+                                    if promoted {
+                                        let status = fetch_ha_status_impl(client).await;
+                                        let _ = res_tx.send(DbResponse::HaStatusFetched(status));
+                                    }
                                     let _ = res_tx.send(DbResponse::Busy(false));
                                 }
                             }
@@ -1453,6 +1468,28 @@ async fn fetch_ha_status_impl(client: &Client) -> Result<HaNodeStatus, String> {
         system_identifier,
         system_identifier_error,
     })
+}
+
+async fn promote_standby_impl(client: &Client) -> Result<bool, String> {
+    let row = client
+        .query_one("SELECT pg_catalog.pg_is_in_recovery()", &[])
+        .await
+        .map_err(|error| format!("Could not verify standby role before promotion: {error}"))?;
+    let is_in_recovery: bool = row
+        .try_get(0)
+        .map_err(|error| format!("Could not read standby role before promotion: {error}"))?;
+    if !is_in_recovery {
+        return Err(
+            "The selected node is no longer in recovery; promotion was not attempted.".to_string(),
+        );
+    }
+
+    let row = client
+        .query_one("SELECT pg_catalog.pg_promote(true, 30)", &[])
+        .await
+        .map_err(|error| format!("PostgreSQL promotion failed: {error}"))?;
+    row.try_get(0)
+        .map_err(|error| format!("Could not read PostgreSQL promotion result: {error}"))
 }
 
 async fn fetch_primary_replication_status(

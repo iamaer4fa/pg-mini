@@ -7,7 +7,9 @@ use crate::activity::ActivitySnapshot;
 use crate::config::ConfigManager;
 use crate::db::{DbRequest, DbResponse, DbWorker};
 use crate::ha::provisioning::HaProvisioningWizard;
-use crate::ha::{HaEventSeverity, HaNode, HaNodeStatus, HaStatusChange, ReplicationStatus};
+use crate::ha::{
+    HaEventSeverity, HaNode, HaNodeStatus, HaStatusChange, NodeRole, ReplicationStatus,
+};
 use crate::models::{
     AppConfig, CellValue, ColumnItem, ConfirmAction, ConfirmDialogState, DatabaseItem,
     DbObjectKind, DbObjectRef, EditableCell, QueryResult, RoleItem, TableItem,
@@ -20,7 +22,7 @@ use crate::ui::columns_view::{ColumnsViewAction, render_columns_view};
 use crate::ui::connection_modal::{ConnectionModal, ConnectionModalAction};
 use crate::ui::data_table::{DataTableAction, DataTableState, export_to_csv, render_data_table};
 use crate::ui::dialogs::{AddColumnModal, CreateTableModal, ObjectDdlModal, render_confirm_dialog};
-use crate::ui::ha_overview::render_ha_overview;
+use crate::ui::ha_overview::{HaNodeTab, HaOverviewAction, render_ha_overview};
 use crate::ui::ha_provisioning::render_ha_provisioning;
 use crate::ui::roles::{RolesAction, RolesViewState};
 use crate::ui::sidebar::{Sidebar, SidebarAction};
@@ -111,6 +113,8 @@ pub struct PgMiniApp {
     ha_selected_connection: Option<String>,
     ha_events: VecDeque<HaStatusChange>,
     ha_node_cache: HashMap<String, HaNodeSnapshot>,
+    ha_node_tabs: HashMap<String, HaNodeTab>,
+    ha_node_config_drafts: HashMap<String, crate::models::ConnectionConfig>,
     ha_provisioning: HaProvisioningWizard,
     sql_editor: SqlEditor,
     last_query_result: Option<Result<QueryResult, String>>,
@@ -201,6 +205,8 @@ impl PgMiniApp {
             ha_selected_connection: None,
             ha_events: VecDeque::new(),
             ha_node_cache: HashMap::new(),
+            ha_node_tabs: HashMap::new(),
+            ha_node_config_drafts: HashMap::new(),
             ha_provisioning: HaProvisioningWizard::default(),
             sql_editor,
             last_query_result: None,
@@ -353,6 +359,119 @@ impl PgMiniApp {
             }
         }
         ids
+    }
+
+    fn request_standby_promotion(
+        &mut self,
+        cluster_id: &str,
+        connection_id: &str,
+        old_primary_fenced: bool,
+    ) {
+        if !old_primary_fenced {
+            self.show_toast(
+                "Promotion cancelled: confirm the old primary is fenced first",
+                true,
+            );
+            return;
+        }
+
+        let Some(cluster) = self
+            .config
+            .ha_clusters
+            .iter()
+            .find(|cluster| cluster.id == cluster_id)
+            .cloned()
+        else {
+            self.show_toast("Promotion cancelled: HA cluster no longer exists", true);
+            return;
+        };
+        if !cluster.connection_ids.iter().any(|id| id == connection_id) {
+            self.show_toast(
+                "Promotion cancelled: node is no longer in this cluster",
+                true,
+            );
+            return;
+        }
+
+        let nodes = self.ha_nodes();
+        let stale_after = Duration::from_secs(self.config.ha_monitoring.stale_after_seconds);
+        let target_is_fresh_standby = nodes.iter().any(|node| {
+            node.connection_id == connection_id
+                && node.is_connected
+                && node.error.is_none()
+                && !node.is_refreshing
+                && node
+                    .last_updated
+                    .is_some_and(|updated| updated.elapsed() < stale_after)
+                && node
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.role == NodeRole::Standby)
+        });
+        if !target_is_fresh_standby {
+            self.show_toast(
+                "Promotion cancelled: target must be a freshly verified, connected standby",
+                true,
+            );
+            return;
+        }
+
+        let another_primary_is_online = cluster.connection_ids.iter().any(|id| {
+            id != connection_id
+                && nodes.iter().any(|node| {
+                    node.connection_id == *id
+                        && node.is_connected
+                        && node.error.is_none()
+                        && node
+                            .last_updated
+                            .is_some_and(|updated| updated.elapsed() < stale_after)
+                        && node
+                            .status
+                            .as_ref()
+                            .is_some_and(|status| status.role == NodeRole::Primary)
+                })
+        });
+        if another_primary_is_online {
+            self.show_toast(
+                "Promotion cancelled: another reachable primary is still reporting",
+                true,
+            );
+            return;
+        }
+
+        if let Some(server) = self
+            .connected_servers
+            .iter_mut()
+            .find(|server| server.config.id == connection_id)
+        {
+            if server.is_busy || server.transaction_open {
+                self.show_toast(
+                    "Promotion cancelled: finish the node's current operation or transaction first",
+                    true,
+                );
+                return;
+            }
+            server.worker.send(DbRequest::PromoteStandby);
+        } else if self.is_connected
+            && self
+                .active_connection
+                .as_ref()
+                .is_some_and(|connection| connection.id == connection_id)
+        {
+            if self.is_busy || self.transaction_open {
+                self.show_toast(
+                    "Promotion cancelled: finish the node's current operation or transaction first",
+                    true,
+                );
+                return;
+            }
+            self.db_worker.send(DbRequest::PromoteStandby);
+        } else {
+            self.show_toast("Promotion cancelled: node is no longer connected", true);
+            return;
+        }
+
+        self.show_toast("Promotion requested from PostgreSQL", false);
     }
 
     fn request_provisioning_preflight(&mut self, connection_ids: Vec<String>) {
@@ -692,6 +811,17 @@ impl PgMiniApp {
                         connection_id,
                         result,
                     } => self.ha_provisioning.finish_preflight(connection_id, result),
+                    DbResponse::StandbyPromoted(result) => match result {
+                        Ok(true) => new_events.push((
+                            HaEventSeverity::Info,
+                            format!("{} was promoted to primary", server.config.name),
+                        )),
+                        Ok(false) => errors.push(format!(
+                            "{}: PostgreSQL did not confirm promotion",
+                            server.config.name
+                        )),
+                        Err(error) => errors.push(format!("{}: {error}", server.config.name)),
+                    },
                     DbResponse::HaStatusFetched(result) => {
                         server.ha_status_pending = false;
                         match result {
@@ -916,6 +1046,11 @@ impl PgMiniApp {
                 } => {
                     self.ha_provisioning.finish_preflight(connection_id, result);
                 }
+                DbResponse::StandbyPromoted(result) => match result {
+                    Ok(true) => self.show_toast("Standby promoted to primary", false),
+                    Ok(false) => self.show_toast("PostgreSQL did not confirm promotion", true),
+                    Err(error) => self.show_toast(error, true),
+                },
                 DbResponse::SchemasFetched { database, result } => {
                     if database == self.current_db {
                         if let Err(error) = &result {
@@ -2074,7 +2209,7 @@ impl eframe::App for PgMiniApp {
                         .auto_shrink([false; 2])
                         .show(ui, |ui| {
                             let nodes = self.ha_nodes();
-                            let (refresh, config_changed) = render_ha_overview(
+                            let (refresh, config_changed, action) = render_ha_overview(
                                 ui,
                                 &mut self.config.ha_clusters,
                                 &self.config.saved_connections,
@@ -2084,6 +2219,8 @@ impl eframe::App for PgMiniApp {
                                 &self.ha_events,
                                 &mut self.ha_new_cluster_name,
                                 &mut self.ha_selected_connection,
+                                &mut self.ha_node_tabs,
+                                &mut self.ha_node_config_drafts,
                             );
                             if refresh {
                                 self.request_ha_refresh();
@@ -2097,6 +2234,69 @@ impl eframe::App for PgMiniApp {
                                 }
                                 self.ha_last_requested = None;
                                 self.request_ha_refresh();
+                            }
+                            if let Some(action) = action {
+                                match action {
+                                    HaOverviewAction::RemoveNode {
+                                        cluster_id,
+                                        connection_id,
+                                        node_name,
+                                        cluster_name,
+                                    } => {
+                                        self.confirm_dialog = ConfirmDialogState {
+                                            is_open: true,
+                                            title: "Remove node from cluster".to_string(),
+                                            message: format!(
+                                                "Remove {node_name} from {cluster_name}? This only changes pg-mini's cluster grouping; it does not disconnect or modify the PostgreSQL server."
+                                            ),
+                                            action: Some(ConfirmAction::RemoveHaClusterNode {
+                                                cluster_id,
+                                                connection_id,
+                                            }),
+                                        };
+                                    }
+                                    HaOverviewAction::SaveConnectionProfile(connection) => {
+                                        if let Some(saved) = self
+                                            .config
+                                            .saved_connections
+                                            .iter_mut()
+                                            .find(|saved| saved.id == connection.id)
+                                        {
+                                            *saved = connection;
+                                            match ConfigManager::save(&self.config) {
+                                                Ok(()) => self.show_toast(
+                                                    "PostgreSQL connection profile saved",
+                                                    false,
+                                                ),
+                                                Err(error) => self.show_toast(error, true),
+                                            }
+                                        } else {
+                                            self.show_toast(
+                                                "Could not save node settings: profile no longer exists",
+                                                true,
+                                            );
+                                        }
+                                    }
+                                    HaOverviewAction::PromoteStandby {
+                                        cluster_id,
+                                        connection_id,
+                                        node_name,
+                                        cluster_name,
+                                    } => {
+                                        self.confirm_dialog = ConfirmDialogState {
+                                            is_open: true,
+                                            title: "Promote PostgreSQL standby".to_string(),
+                                            message: format!(
+                                                "Promote {node_name} in {cluster_name} to primary? You must first fence the former primary so it cannot accept writes. Promoting without fencing can create split-brain and data loss. pg-mini cannot demote or reconfigure the former primary."
+                                            ),
+                                            action: Some(ConfirmAction::PromoteStandby {
+                                                cluster_id,
+                                                connection_id,
+                                                old_primary_fenced: false,
+                                            }),
+                                        };
+                                    }
+                                }
                             }
                             let connected_ids = self.connected_connection_ids();
                             let provisioning_busy = self.is_busy
@@ -2253,6 +2453,30 @@ impl eframe::App for PgMiniApp {
                         table,
                         primary_key,
                     });
+                }
+                ConfirmAction::RemoveHaClusterNode {
+                    cluster_id,
+                    connection_id,
+                } => {
+                    if let Some(cluster) = self
+                        .config
+                        .ha_clusters
+                        .iter_mut()
+                        .find(|cluster| cluster.id == cluster_id)
+                    {
+                        cluster.connection_ids.retain(|id| id != &connection_id);
+                        match ConfigManager::save(&self.config) {
+                            Ok(()) => self.show_toast("Node removed from cluster", false),
+                            Err(error) => self.show_toast(error, true),
+                        }
+                    }
+                }
+                ConfirmAction::PromoteStandby {
+                    cluster_id,
+                    connection_id,
+                    old_primary_fenced,
+                } => {
+                    self.request_standby_promotion(&cluster_id, &connection_id, old_primary_fenced)
                 }
             }
         }
