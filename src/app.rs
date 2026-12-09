@@ -2209,7 +2209,8 @@ impl eframe::App for PgMiniApp {
                         .auto_shrink([false; 2])
                         .show(ui, |ui| {
                             let nodes = self.ha_nodes();
-                            let (refresh, config_changed, action) = render_ha_overview(
+                            let (refresh, config_changed, layout_changed, action) =
+                                render_ha_overview(
                                 ui,
                                 &mut self.config.ha_clusters,
                                 &self.config.saved_connections,
@@ -2234,6 +2235,14 @@ impl eframe::App for PgMiniApp {
                                 }
                                 self.ha_last_requested = None;
                                 self.request_ha_refresh();
+                            }
+                            if layout_changed && !config_changed {
+                                if let Err(error) = ConfigManager::save(&self.config) {
+                                    self.show_toast(
+                                        format!("Could not save HA node layout: {error}"),
+                                        true,
+                                    );
+                                }
                             }
                             if let Some(action) = action {
                                 match action {
@@ -2465,6 +2474,7 @@ impl eframe::App for PgMiniApp {
                         .find(|cluster| cluster.id == cluster_id)
                     {
                         cluster.connection_ids.retain(|id| id != &connection_id);
+                        cluster.node_positions.remove(&connection_id);
                         match ConfigManager::save(&self.config) {
                             Ok(()) => self.show_toast("Node removed from cluster", false),
                             Err(error) => self.show_toast(error, true),

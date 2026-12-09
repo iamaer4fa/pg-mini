@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::Instant;
 
 pub mod provisioning;
@@ -164,49 +165,15 @@ pub struct HaCluster {
     pub name: String,
     #[serde(default)]
     pub connection_ids: Vec<String>,
+    #[serde(default)]
+    pub node_positions: HashMap<String, HaNodePosition>,
 }
 
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TopologyNodeState {
-    PrimaryHealthy,
-    StandbyHealthy,
-    Stale,
-    Disconnected,
-    Error,
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HaNodePosition {
+    pub x: i32,
+    pub y: i32,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopologyNode {
-    pub connection_id: String,
-    pub label: String,
-    pub endpoint: String,
-    pub role_label: String,
-    pub state: TopologyNodeState,
-    pub system_identifier: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TopologyEdgeHealth {
-    Verified,
-    Unverified,
-    Conflict,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopologyEdge {
-    pub from_connection_id: String,
-    pub to_connection_id: String,
-    pub label: String,
-    pub health: TopologyEdgeHealth,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ClusterTopology {
-    pub nodes: Vec<TopologyNode>,
-    pub edges: Vec<TopologyEdge>,
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -263,8 +230,18 @@ mod tests {
             id: "cluster-1".to_string(),
             name: "production".to_string(),
             connection_ids: vec!["primary".to_string()],
+            node_positions: Default::default(),
         };
         assert_eq!(cluster.connection_ids, ["primary"]);
+    }
+
+    #[test]
+    fn legacy_clusters_without_node_positions_deserialize() {
+        let cluster: HaCluster = serde_json::from_str(
+            r#"{"id":"cluster-1","name":"production","connection_ids":["primary"]}"#,
+        )
+        .unwrap();
+        assert!(cluster.node_positions.is_empty());
     }
 
     #[test]
