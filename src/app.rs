@@ -1265,26 +1265,49 @@ impl eframe::App for PgMiniApp {
             .active_connection
             .as_ref()
             .map(|config| config.id.clone());
+        let connected_ids = self.connected_connection_ids();
         let mut server_options: Vec<(String, String)> = self
-            .connected_servers
+            .config
+            .saved_connections
             .iter()
-            .map(|server| {
+            .map(|config| {
+                let server = self
+                    .connected_servers
+                    .iter()
+                    .find(|server| server.config.id == config.id);
+                let endpoint = server
+                    .map(|server| format!("{} / {}", server.host_port, server.current_db))
+                    .or_else(|| {
+                        self.active_connection
+                            .as_ref()
+                            .filter(|active| self.is_connected && active.id == config.id)
+                            .map(|_| format!("{} / {}", self.host_port, self.current_db))
+                    })
+                    .unwrap_or_else(|| {
+                        format!("{}:{} / {}", config.host, config.port, config.database)
+                    });
+                let connection_state = if connected_ids.contains(&config.id) {
+                    "Connected"
+                } else {
+                    "Saved"
+                };
                 (
-                    server.config.id.clone(),
-                    format!(
-                        "{} — {}/{}",
-                        server.config.name, server.host_port, server.current_db
-                    ),
+                    config.id.clone(),
+                    format!("{} — {} ({connection_state})", config.name, endpoint),
                 )
             })
             .collect();
-        if self.is_connected {
-            if let Some(config) = &self.active_connection {
-                server_options.push((
-                    config.id.clone(),
-                    format!("{} — {}/{}", config.name, self.host_port, self.current_db),
-                ));
-            }
+        if self.is_connected
+            && let Some(config) = &self.active_connection
+            && !server_options.iter().any(|(id, _)| id == &config.id)
+        {
+            server_options.push((
+                config.id.clone(),
+                format!(
+                    "{} — {} / {} (Connected)",
+                    config.name, self.host_port, self.current_db
+                ),
+            ));
         }
 
         TopBottomPanel::top("top_panel").show(ctx, |ui| {
@@ -1304,7 +1327,7 @@ impl eframe::App for PgMiniApp {
 
                 ui.separator();
 
-                if !self.connected_servers.is_empty() {
+                if server_options.len() > 1 {
                     let active_label = active_server_id
                         .as_ref()
                         .and_then(|id| server_options.iter().find(|(server_id, _)| server_id == id))
@@ -1411,7 +1434,21 @@ impl eframe::App for PgMiniApp {
             ui.add_space(3.0);
         });
         if let Some(server_id) = switch_to_server {
-            self.switch_active_server(&server_id);
+            if self
+                .connected_servers
+                .iter()
+                .any(|server| server.config.id == server_id)
+            {
+                self.switch_active_server(&server_id);
+            } else if let Some(config) = self
+                .config
+                .saved_connections
+                .iter()
+                .find(|config| config.id == server_id)
+                .cloned()
+            {
+                self.connect_to_server(config);
+            }
         }
 
         // Bottom Status Bar

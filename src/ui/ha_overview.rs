@@ -267,87 +267,106 @@ pub fn render_ha_overview(
 }
 
 fn render_node(ui: &mut Ui, node: &HaNode, stale_after_seconds: u64) {
+    let role = node
+        .status
+        .as_ref()
+        .map(|status| status.role.label())
+        .unwrap_or("Role unknown");
+    let connection_state = if node.is_connected && node.error.is_none() {
+        "Connected"
+    } else if node.is_connected {
+        "Status check failed"
+    } else {
+        "Not connected"
+    };
+
     ui.group(|ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&node.name).strong());
-            ui.label(format!("{} / {}", node.host_port, node.database));
-            if node.is_connected && node.error.is_none() {
-                ui.label(RichText::new("Connected").color(Color32::LIGHT_GREEN));
-            } else if node.is_connected {
-                ui.label(RichText::new("Status check failed").color(Color32::YELLOW));
-            } else {
-                ui.label(RichText::new("Not connected").color(Color32::GRAY));
-            }
-            if let Some(updated) = node.last_updated {
-                let age = updated.elapsed();
-                if age >= Duration::from_secs(stale_after_seconds) {
-                    ui.label(
-                        RichText::new(format!("STALE — updated {}s ago", age.as_secs()))
-                            .small()
-                            .color(Color32::YELLOW),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(format!("Updated {}s ago", age.as_secs()))
-                            .small()
-                            .color(Color32::GRAY),
-                    );
-                }
-            } else if node.is_refreshing {
-                ui.label(RichText::new("Checking...").small().color(Color32::YELLOW));
-            } else {
-                ui.label(RichText::new("Not checked").small().color(Color32::GRAY));
-            }
-        });
-        if let Some(error) = &node.error {
-            ui.label(RichText::new(error).color(Color32::YELLOW));
-        }
-        match &node.status {
-            Some(status) => {
-                let role_color = match status.role {
-                    NodeRole::Primary => Color32::from_rgb(100, 220, 130),
-                    NodeRole::Standby => Color32::from_rgb(100, 180, 255),
-                };
-                ui.label(
-                    RichText::new(status.role.label())
-                        .color(role_color)
-                        .strong(),
-                );
-                if let Some(identifier) = &status.system_identifier {
-                    ui.label(format!("Cluster system identifier: {identifier}"));
-                } else if let Some(error) = &status.system_identifier_error {
-                    ui.label(
-                        RichText::new(format!("Cluster identifier unknown: {error}"))
-                            .small()
-                            .color(Color32::YELLOW),
-                    );
-                }
-                match &status.replication {
-                    ReplicationStatus::Primary { standbys } => {
-                        primary_standby_details(ui, standbys);
-                    }
-                    ReplicationStatus::Standby { receiver } => {
-                        if let Some(receiver) = receiver {
-                            wal_receiver_details(ui, receiver);
-                        } else {
-                            ui.label("WAL receiver: none reported");
-                        }
-                    }
-                    ReplicationStatus::Unknown { reason } => {
+        egui::CollapsingHeader::new(format!(
+            "{} — {} / {} · {} · {}",
+            node.name, node.host_port, node.database, role, connection_state
+        ))
+        .id_salt(("ha_node", &node.connection_id))
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(updated) = node.last_updated {
+                    let age = updated.elapsed();
+                    if age >= Duration::from_secs(stale_after_seconds) {
                         ui.label(
-                            RichText::new(format!("Replication status unknown: {reason}"))
+                            RichText::new(format!("STALE — updated {}s ago", age.as_secs()))
+                                .small()
+                                .color(Color32::YELLOW),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!("Updated {}s ago", age.as_secs()))
+                                .small()
+                                .color(Color32::GRAY),
+                        );
+                    }
+                } else if node.is_refreshing {
+                    ui.label(RichText::new("Checking...").small().color(Color32::YELLOW));
+                } else {
+                    ui.label(RichText::new("Not checked").small().color(Color32::GRAY));
+                }
+                if node.is_connected && node.error.is_none() {
+                    ui.label(RichText::new("Connected").color(Color32::LIGHT_GREEN));
+                } else if node.is_connected {
+                    ui.label(RichText::new("Status check failed").color(Color32::YELLOW));
+                } else {
+                    ui.label(RichText::new("Not connected").color(Color32::GRAY));
+                }
+            });
+            if let Some(error) = &node.error {
+                ui.label(RichText::new(error).color(Color32::YELLOW));
+            }
+            match &node.status {
+                Some(status) => {
+                    let role_color = match status.role {
+                        NodeRole::Primary => Color32::from_rgb(100, 220, 130),
+                        NodeRole::Standby => Color32::from_rgb(100, 180, 255),
+                    };
+                    ui.label(
+                        RichText::new(status.role.label())
+                            .color(role_color)
+                            .strong(),
+                    );
+                    if let Some(identifier) = &status.system_identifier {
+                        ui.label(format!("Cluster system identifier: {identifier}"));
+                    } else if let Some(error) = &status.system_identifier_error {
+                        ui.label(
+                            RichText::new(format!("Cluster identifier unknown: {error}"))
+                                .small()
                                 .color(Color32::YELLOW),
                         );
                     }
+                    match &status.replication {
+                        ReplicationStatus::Primary { standbys } => {
+                            primary_standby_details(ui, standbys);
+                        }
+                        ReplicationStatus::Standby { receiver } => {
+                            if let Some(receiver) = receiver {
+                                wal_receiver_details(ui, receiver);
+                            } else {
+                                ui.label("WAL receiver: none reported");
+                            }
+                        }
+                        ReplicationStatus::Unknown { reason } => {
+                            ui.label(
+                                RichText::new(format!("Replication status unknown: {reason}"))
+                                    .color(Color32::YELLOW),
+                            );
+                        }
+                    }
+                }
+                None if node.is_connected => {
+                    ui.label(RichText::new("Role unknown").color(Color32::YELLOW));
+                }
+                None => {
+                    ui.label(RichText::new("Role unknown").color(Color32::GRAY));
                 }
             }
-            None if node.is_connected => {
-                ui.label(RichText::new("Role unknown").color(Color32::YELLOW));
-            }
-            None => {
-                ui.label(RichText::new("Role unknown").color(Color32::GRAY));
-            }
-        }
+        });
     });
 }
 
