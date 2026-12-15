@@ -197,6 +197,11 @@ pub enum DbResponse {
         refresh_tables: bool,
         refresh_columns: bool,
     },
+    InsertRowFailed {
+        schema: String,
+        table: String,
+        details: String,
+    },
     OperationFailed(String),
     Busy(bool),
 }
@@ -1256,8 +1261,21 @@ impl DbWorker {
                                                 refresh_columns: true,
                                             });
                                         }
-                                        Err(err) => {
-                                            let _ = res_tx.send(DbResponse::OperationFailed(err));
+                                        Err(failure) => {
+                                            let mut details =
+                                                format!("Table: {schema}.{table}\n\n");
+                                            if let Some(sql) = failure.sql {
+                                                details.push_str(&format!("Command:\n{sql}\n\n"));
+                                            }
+                                            details.push_str(&format!(
+                                                "Error:\n{}\n\nTechnical details:\n{}",
+                                                failure.message, failure.diagnostic
+                                            ));
+                                            let _ = res_tx.send(DbResponse::InsertRowFailed {
+                                                schema,
+                                                table,
+                                                details,
+                                            });
                                         }
                                     }
                                     let _ = res_tx.send(DbResponse::Busy(false));
@@ -3651,12 +3669,18 @@ async fn update_row_impl(
     execute_single_row_mutation(client, &sql, "update").await
 }
 
+struct InsertRowFailure {
+    message: String,
+    diagnostic: String,
+    sql: Option<String>,
+}
+
 async fn insert_row_impl(
     client: &Client,
     schema: &str,
     table: &str,
     values: &[(String, EditableCell)],
-) -> Result<(), String> {
+) -> Result<(), InsertRowFailure> {
     let supplied: Vec<_> = values
         .iter()
         .filter(|(_, value)| !value.use_default)
@@ -3676,7 +3700,12 @@ async fn insert_row_impl(
         let vals = supplied
             .iter()
             .map(|(_, value)| edited_cell_sql(value))
-            .collect::<Result<Vec<_>, _>>()?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| InsertRowFailure {
+                message: error.clone(),
+                diagnostic: error,
+                sql: None,
+            })?
             .join(", ");
         format!(
             "INSERT INTO \"{}\".\"{}\" ({}) VALUES ({});",
@@ -3690,7 +3719,11 @@ async fn insert_row_impl(
         .simple_query(&sql)
         .await
         .map(|_| ())
-        .map_err(|e| format!("Failed to insert row: {}", e))
+        .map_err(|error| InsertRowFailure {
+            message: format!("Failed to insert row: {error}"),
+            diagnostic: format!("{error:#?}"),
+            sql: Some(sql),
+        })
 }
 
 async fn delete_row_impl(

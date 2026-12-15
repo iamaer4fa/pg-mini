@@ -8,6 +8,7 @@ pub struct DataTableState {
     pub current_page: usize,
     pub editing_row: Option<(usize, Vec<EditableCell>)>,
     pub adding_row: Option<Vec<EditableCell>>,
+    pub focus_new_row_first_cell: bool,
     pub mutation_pending: bool,
 }
 
@@ -19,6 +20,7 @@ impl Default for DataTableState {
             current_page: 0,
             editing_row: None,
             adding_row: None,
+            focus_new_row_first_cell: false,
             mutation_pending: false,
         }
     }
@@ -119,6 +121,7 @@ pub fn render_data_table(
                         })
                         .collect(),
                 );
+                state.focus_new_row_first_cell = true;
             }
             if state.mutation_pending {
                 ui.label(RichText::new("Saving…").color(Color32::YELLOW));
@@ -255,6 +258,33 @@ pub fn render_data_table(
 
     ui.separator();
 
+    if state.adding_row.is_some() {
+        ui.horizontal(|ui| {
+            ui.label("New row: enter values below, then save.");
+            if ui
+                .add_enabled(
+                    !state.mutation_pending,
+                    egui::Button::new("Save New Row").fill(Color32::from_rgb(60, 160, 80)),
+                )
+                .clicked()
+            {
+                if let Some(values) = &state.adding_row {
+                    action = Some(DataTableAction::InsertRow {
+                        values: values.clone(),
+                    });
+                    state.mutation_pending = true;
+                }
+            }
+            if ui
+                .add_enabled(!state.mutation_pending, egui::Button::new("Cancel"))
+                .clicked()
+            {
+                state.adding_row = None;
+                state.focus_new_row_first_cell = false;
+            }
+        });
+    }
+
     // Filter rows based on search query
     let filter_text = state.search_query.trim().to_lowercase();
     let display_rows: Vec<(usize, &Vec<CellValue>)> = result
@@ -278,6 +308,7 @@ pub fn render_data_table(
     // Add one extra row for the "adding row" if in insert mode
     let adding_row_active = state.adding_row.is_some();
     let total_rows = display_rows.len() + if adding_row_active { 1 } else { 0 };
+    let mut focus_new_row_first_cell = state.focus_new_row_first_cell;
 
     TableBuilder::new(ui)
         .striped(true)
@@ -345,22 +376,25 @@ pub fn render_data_table(
                                             .desired_width(95.0)
                                             .id(widget_id);
                                         let enabled = !value.is_null && !value.use_default;
-                                        let resp = if enabled {
-                                            ui.add(text_edit)
+                                        if enabled {
+                                            ui.add(text_edit);
                                         } else {
-                                            ui.add_enabled(false, text_edit)
-                                        };
-                                        // Auto-focus first cell on first render
-                                        if c_idx == 0 && !resp.has_focus() {
+                                            ui.add_enabled(false, text_edit);
+                                        }
+                                        if c_idx == 0 && focus_new_row_first_cell {
                                             ui.memory_mut(|m| m.request_focus(widget_id));
+                                            focus_new_row_first_cell = false;
                                         }
                                         // NULL checkbox
-                                        let null_changed = ui.checkbox(&mut value.is_null, "NULL").changed();
+                                        let null_changed =
+                                            ui.checkbox(&mut value.is_null, "NULL").changed();
                                         if null_changed && value.is_null {
                                             value.use_default = false;
                                         }
                                         // DEFAULT checkbox
-                                        let default_changed = ui.checkbox(&mut value.use_default, "DEFAULT").changed();
+                                        let default_changed = ui
+                                            .checkbox(&mut value.use_default, "DEFAULT")
+                                            .changed();
                                         if default_changed && value.use_default {
                                             value.is_null = false;
                                         }
@@ -375,31 +409,7 @@ pub fn render_data_table(
                     // Actions column for new row
                     if is_table_view && allow_insert && !primary_key_columns.is_empty() {
                         row.col(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        !state.mutation_pending,
-                                        egui::Button::new("Save").fill(Color32::from_rgb(60, 160, 80)),
-                                    )
-                                    .clicked()
-                                {
-                                    if let Some(values) = &state.adding_row {
-                                        action = Some(DataTableAction::InsertRow {
-                                            values: values.clone(),
-                                        });
-                                        state.mutation_pending = true;
-                                    }
-                                }
-                                if ui
-                                    .add_enabled(
-                                        !state.mutation_pending,
-                                        egui::Button::new("Cancel"),
-                                    )
-                                    .clicked()
-                                {
-                                    state.adding_row = None;
-                                }
-                            });
+                            ui.label("");
                         });
                     }
                 } else if let Some((original_idx, row_data)) = display_rows.get(idx) {
@@ -551,6 +561,7 @@ pub fn render_data_table(
                 }
             });
         });
+    state.focus_new_row_first_cell = focus_new_row_first_cell;
 
     action
 }

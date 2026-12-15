@@ -132,6 +132,8 @@ pub struct PgMiniApp {
     active_tab: ActiveTab,
     sidebar: Sidebar,
     toast: Option<Toast>,
+    insert_error_details: Option<String>,
+    show_insert_error_details: bool,
     show_about: bool,
     update_check_receiver: Option<Receiver<Option<crate::models::UpdateInfo>>>,
 }
@@ -220,6 +222,8 @@ impl PgMiniApp {
             active_tab: ActiveTab::SqlEditor,
             sidebar: Sidebar::default(),
             toast: None,
+            insert_error_details: None,
+            show_insert_error_details: false,
             show_about: false,
             update_check_receiver,
         }
@@ -1298,6 +1302,21 @@ impl PgMiniApp {
                     self.table_data_state.mutation_pending = false;
                     self.show_toast(err, true);
                 }
+                DbResponse::InsertRowFailed {
+                    schema,
+                    table,
+                    details,
+                } => {
+                    self.table_data_state.mutation_pending = false;
+                    self.insert_error_details = Some(details);
+                    self.show_insert_error_details = false;
+                    self.show_toast(
+                        format!(
+                            "Could not insert a row into {schema}.{table}. Check required fields, data types, constraints, or permissions. Use “View insert error” for PostgreSQL details."
+                        ),
+                        true,
+                    );
+                }
                 DbResponse::Busy(busy) => {
                     self.is_busy = busy;
                 }
@@ -1586,6 +1605,7 @@ impl eframe::App for PgMiniApp {
             }
         }
 
+        let mut open_insert_error_details = false;
         // Bottom Status Bar
         TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1627,6 +1647,9 @@ impl eframe::App for PgMiniApp {
                         }
                     }
                 }
+                if self.insert_error_details.is_some() && ui.button("View insert error").clicked() {
+                    open_insert_error_details = true;
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
@@ -1636,6 +1659,9 @@ impl eframe::App for PgMiniApp {
                     );
                 });
             });
+            if open_insert_error_details {
+                self.show_insert_error_details = true;
+            }
         });
 
         // Left Sidebar: lazy PostgreSQL object browser
@@ -2061,6 +2087,7 @@ impl eframe::App for PgMiniApp {
                     if let Some(action) = self.sql_editor.show(
                         ui,
                         &self.last_query_result,
+                        &self.current_db,
                         self.is_connected,
                         self.is_busy,
                         self.sql_query_running,
@@ -2616,6 +2643,45 @@ impl eframe::App for PgMiniApp {
             if !keep_open {
                 self.rename_object = None;
             }
+        }
+
+        if self.show_insert_error_details {
+            let mut keep_open = true;
+            let mut copy_details = false;
+            egui::Window::new("Insert Error Details")
+                .collapsible(false)
+                .resizable(true)
+                .open(&mut keep_open)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.label(
+                        "The row could not be inserted. Review the command and PostgreSQL diagnostic below.",
+                    );
+                    ui.add_space(8.0);
+                    if let Some(details) = &self.insert_error_details {
+                        let mut details = details.clone();
+                        egui::ScrollArea::vertical()
+                            .max_height(420.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut details)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(680.0)
+                                        .desired_rows(18)
+                                        .interactive(false),
+                                );
+                            });
+                        if ui.button("Copy error details").clicked() {
+                            copy_details = true;
+                        }
+                    }
+                });
+            if copy_details {
+                if let Some(details) = &self.insert_error_details {
+                    ctx.output_mut(|output| output.copied_text = details.clone());
+                }
+            }
+            self.show_insert_error_details = keep_open;
         }
 
         // About Modal

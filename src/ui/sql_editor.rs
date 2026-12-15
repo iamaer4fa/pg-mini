@@ -172,6 +172,7 @@ impl SqlEditor {
         &mut self,
         ui: &mut Ui,
         last_result: &Option<Result<QueryResult, String>>,
+        current_database: &str,
         is_connected: bool,
         is_busy: bool,
         query_running: bool,
@@ -207,6 +208,19 @@ impl SqlEditor {
             .auto_shrink([true, false])
             .show(ui, |ui| {
                 ui.set_min_width(available_size.x);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("SQL session database:").strong());
+                    if is_connected {
+                        ui.label(
+                            RichText::new(current_database)
+                                .strong()
+                                .color(Color32::from_rgb(80, 190, 130)),
+                        );
+                    } else {
+                        ui.label(RichText::new("Disconnected").color(Color32::GRAY));
+                    }
+                });
+                ui.separator();
         let has_more_rows = last_result
             .as_ref()
             .and_then(|result| result.as_ref().ok())
